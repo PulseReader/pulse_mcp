@@ -89,6 +89,8 @@ struct Held {
     pages: HashMap<u64, Page>,
     browsing: bool,
     folder: Option<Result<(Location, Vec<FileSet>), Problem>>,
+    joining: Option<String>,
+    joined: Option<Result<(), Problem>>,
     asked: bool,
 }
 
@@ -156,6 +158,15 @@ impl Held {
                     heard.trouble(problem);
                 }
             }
+            Update::Connected(name) if self.joining.as_ref() == Some(&name) => {
+                self.joined = Some(Ok(()));
+            }
+            Update::Problem {
+                session: None,
+                problem,
+            } if self.joining.is_some() && self.joined.is_none() => {
+                self.joined = Some(Err(problem));
+            }
             Update::Problem {
                 session: None,
                 problem,
@@ -194,6 +205,14 @@ fn stuck() -> String {
 
 pub fn deadline() -> Instant {
     Instant::now() + PATIENCE
+}
+
+fn unanswered(server: &str) -> Problem {
+    Problem::new(
+        ProblemKind::Unreachable,
+        format!("{server} didn’t answer in time."),
+        "Try again.",
+    )
 }
 
 pub struct Hub {
@@ -584,11 +603,34 @@ impl Hub {
 
     pub async fn browse(&self, server: &str, folder: &str) -> Result<Vec<FileSet>, Problem> {
         let _one = self.browsing.lock().await;
+        lock(&self.held).asked = false;
+        self.listed(server, folder).await
+    }
+
+    pub async fn reach(&self, server: Server, folder: &str) -> Result<Vec<FileSet>, Problem> {
+        let _one = self.browsing.lock().await;
+        let name = server.name.clone();
+        {
+            let mut held = lock(&self.held);
+            held.asked = false;
+            held.joining = Some(name.clone());
+            held.joined = None;
+        }
+        self.send(Command::Connect(server));
+        let joined = self.wait(LOADING, |held| held.joined.take()).await;
+        lock(&self.held).joining = None;
+        match joined {
+            Some(Ok(())) => self.listed(&name, folder).await,
+            Some(Err(problem)) => Err(problem),
+            None => Err(unanswered(&name)),
+        }
+    }
+
+    async fn listed(&self, server: &str, folder: &str) -> Result<Vec<FileSet>, Problem> {
         {
             let mut held = lock(&self.held);
             held.browsing = true;
             held.folder = None;
-            held.asked = false;
         }
         let location = Location::Server(server.into());
         self.send(Command::Browse {
@@ -600,11 +642,7 @@ impl Hub {
         match found {
             Some(Ok((from, sets))) if from == location => Ok(sets),
             Some(Err(problem)) => Err(problem),
-            _ => Err(Problem::new(
-                ProblemKind::Unreachable,
-                format!("{server} didn’t answer in time."),
-                "Try again.",
-            )),
+            _ => Err(unanswered(server)),
         }
     }
 }

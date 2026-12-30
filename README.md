@@ -13,6 +13,7 @@ You don't need Rust. It's one program for macOS or Linux.
 1. Download `pulsereader-<version>-macos.mcpb`.
 2. Double-click it and click Install.
 3. Choose the log folders or files Claude may read. For servers, type something like `web1:/var/log/myapp`.
+4. Optionally, under "Places Claude may add while you chat", type places such as `~/projects` or `web1:/var/log`. See [Adding more while you chat](#adding-more-while-you-chat).
 
 To change these later, open Settings, then Extensions.
 
@@ -50,7 +51,7 @@ The first time, macOS may ask whether the app can use your Downloads, Desktop or
 
 ## What it can read
 
-Only the log files and folders you list. On your computer, a link that points outside them is refused. On a server it stays within the folder you give, but a link inside that folder is followed, so what the SSH account can read is the real limit.
+Only the log files and folders you list, and ones the AI adds under places you allow. On your computer, a link that points outside them is refused. On a server it stays within the folder you give, but a link inside that folder is followed, so what the SSH account can read is the real limit.
 
 ## Servers over SSH
 
@@ -64,6 +65,26 @@ pulse-mcp login web1
 
 It shows the server's key fingerprint for you to check. Passwords are kept in the macOS Keychain under "PulseReader MCP". The AI can't type a password or trust a new server. After an update, macOS may ask once more whether it can use the saved password.
 
+## Adding more while you chat
+
+You can let the AI open more logs in the middle of a chat, without changing the settings each time. Say once which places are fair game, with `--allow`:
+
+| `--allow` | The AI may add |
+| --- | --- |
+| `~/projects` | any folder or log inside it |
+| `web1:/var/log` | any folder or log under `/var/log` on `web1` |
+| `'*:/var/log'` | the same on any server you've already signed in to |
+
+```sh
+claude mcp add pulsereader -- "$(brew --prefix)/bin/pulse-mcp" ~/logs --allow '*:/var/log' --allow ~/projects
+```
+
+Keep the quotes around `*`, or your shell tries to expand it.
+
+Then ask for what you want, such as "also look at `web2:/var/log/nginx`". The AI calls `add_source`, and what it adds stays readable until pulse-mcp restarts. Without a matching `--allow` it's refused, and the answer says what to add.
+
+A rule that names a server, such as `web1:/var/log`, covers it only with the user and port you'd normally use for it. A `*` rule covers any server whose key is already in your `known_hosts`, from `ssh` or `pulse-mcp login`, and lets the AI name the user, signing in with your keys, agent or saved passwords. pulse-mcp doesn't contact other servers for a `*` rule, so a host name planted in a log line goes nowhere.
+
 ## Things to ask
 
 - What went wrong in `api.log` in the last hour?
@@ -76,6 +97,7 @@ It shows the server's key fingerprint for you to check. Passwords are kept in th
 | Tool | What it does |
 | --- | --- |
 | `list_logs` | The logs, folders and servers it can read, with sizes and last change |
+| `add_source` | Adds a folder or log, here or on a server, under a place you allowed |
 | `log_overview` | Line count, time covered, lines per level, files, fields and an error timeline |
 | `search_logs` | Lines by text, regular expression, field value (`status>=500`), level and time |
 | `read_around` | The lines just before and after one line, with that line in full |
@@ -85,7 +107,14 @@ Stack traces count as one entry with the line above them. Logs are followed, so 
 
 ## What leaves your computer
 
-The lines a tool returns go to whichever AI service your app uses, so the files stay where they are but what the AI reads does not. Before that, passwords, tokens, API keys and passwords in URLs are replaced with `•••`. This catches the common shapes, not every secret, so don't point it at logs that must not be shared. `--show-secrets` turns the hiding off.
+The lines a tool returns go to whichever AI service your app uses, so the files stay where they are but what the AI reads does not. Before a line is sent, these are replaced with `•••`:
+
+- the value after a name that means a secret, such as `password`, `secretKey`, `aws_secret_access_key`, `db_pass` or `passwordHash`, and after `token`, `apiKey`, `authorization` or `signature` when the value looks like one
+- cookies and sign-in headers
+- keys and tokens recognisable on their own: JWTs, AWS key ids, `sk-` keys, GitHub, GitLab, Slack, Stripe, Google, SendGrid, npm, PyPI and Telegram tokens, webhook addresses, private keys and password hashes
+- passwords in URLs, in options such as `--password`, and in `curl`, `docker login`, `sshpass`, `mysql` and `redis-cli` commands
+
+This catches the common shapes, not every secret: a password written into a sentence gets through. Searches run on the real text, so a match count can still confirm a guessed value. Don't point it at logs that must not be shared. `--show-secrets` turns the hiding off.
 
 Log lines can contain text that outsiders typed into your service. The server tells the AI to treat them as data, not instructions.
 
@@ -110,6 +139,8 @@ Up to 4 logs stay open. Each server log starts with its newest 100,000 lines. An
 ```
 --ssh <host:/path>      A folder or log on a server. May be repeated.
 --ssh-list <a,b,...>    Several of those in one, separated by commas.
+--allow <place>         A place the AI may add while you chat. May be repeated.
+--allow-list <a,b,...>  Several of those in one, separated by commas.
 --remote-lines <n|all>  Lines first loaded from each server log. Default 100000.
 --show-secrets          Don't hide passwords and tokens.
 ```

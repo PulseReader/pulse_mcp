@@ -2,6 +2,7 @@ mod access;
 mod format;
 mod hub;
 mod login;
+mod secrets;
 mod tools;
 
 use std::{env, mem, process::ExitCode, ptr, sync::Arc};
@@ -21,12 +22,17 @@ Usage:
   pulse-mcp [options] <log file or folder>...
   pulse-mcp login [user@]host[:port]
 
-It reads only what you list here, and never changes it.
+It reads only what you list here, plus what you allow the AI to add, and never
+changes it.
 
 Options:
   --ssh <host:/path>      A folder or log on a server. May be repeated.
                           user@host:/path and ssh://user@host:port/path work too.
   --ssh-list <a,b,...>    Several of those in one, separated by commas.
+  --allow <place>         A place the AI may add while you chat: a folder,
+                          host:/path, or '*:/path' for that folder on any
+                          server you've signed in to. May be repeated.
+  --allow-list <a,b,...>  Several of those in one, separated by commas.
   --remote-lines <n|all>  Lines first loaded from each server log. Default 100000.
   --show-secrets          Don't hide passwords and tokens in what the AI sees.
   -h, --help              Show this.
@@ -40,6 +46,7 @@ and its password is kept in your keychain.
 struct Options {
     paths: Vec<String>,
     servers: Vec<String>,
+    allow: Vec<String>,
     server_lines: Option<usize>,
     hide_secrets: bool,
 }
@@ -49,6 +56,7 @@ impl Default for Options {
         Self {
             paths: Vec::new(),
             servers: Vec::new(),
+            allow: Vec::new(),
             server_lines: Some(100_000),
             hide_secrets: true,
         }
@@ -65,6 +73,14 @@ enum Wanted {
 
 fn unfilled(arg: &str) -> bool {
     arg.is_empty() || (arg.starts_with("${") && arg.ends_with('}'))
+}
+
+fn listed(value: &str) -> impl Iterator<Item = String> + '_ {
+    value
+        .split([',', '\n'])
+        .map(str::trim)
+        .filter(|item| !unfilled(item))
+        .map(str::to_string)
 }
 
 fn wanted(args: impl IntoIterator<Item = String>) -> Result<Wanted, String> {
@@ -98,13 +114,11 @@ fn wanted(args: impl IntoIterator<Item = String>) -> Result<Wanted, String> {
         match name {
             "--" => only_paths = true,
             "--ssh" => options.servers.push(value()?),
-            "--ssh-list" => options.servers.extend(
-                value()?
-                    .split([',', '\n'])
-                    .map(str::trim)
-                    .filter(|server| !unfilled(server))
-                    .map(str::to_string),
-            ),
+            "--ssh-list" => options.servers.extend(listed(&value()?)),
+            "--allow" => options
+                .allow
+                .extend(Some(value()?).filter(|place| !unfilled(place.trim()))),
+            "--allow-list" => options.allow.extend(listed(&value()?)),
             "--remote-lines" => {
                 let lines = value()?;
                 options.server_lines = match lines.as_str() {
@@ -141,12 +155,12 @@ fn local_offset_minutes() -> i64 {
 }
 
 fn serve(options: Options) -> Result<(), String> {
-    let client = SshClient::new();
-    let access = Access::new(&options.paths, &options.servers, &client)?;
+    let client = Arc::new(SshClient::new());
+    let access = Access::new(&options.paths, &options.servers, &options.allow, &client)?;
     for note in &access.left_out {
         eprintln!("pulse-mcp: {note}");
     }
-    if access.is_empty() {
+    if access.is_empty() && access.allowed.is_empty() {
         eprintln!(
             "pulse-mcp: nothing to read yet. Add log files, folders or --ssh servers to its arguments."
         );
@@ -158,7 +172,13 @@ fn serve(options: Options) -> Result<(), String> {
         .map(|held| held.server.clone())
         .collect();
     let hub = Arc::new(Hub::start(zone, servers, options.server_lines));
-    let logs = Logs::new(hub.clone(), access, zone, options.hide_secrets);
+    let logs = Logs::new(
+        hub.clone(),
+        access,
+        client.clone(),
+        zone,
+        options.hide_secrets,
+    );
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -257,6 +277,19 @@ mod tests {
         assert_eq!(
             read(&["--ssh-list=${user_config.servers}"]),
             Ok(Wanted::Serve(Options::default()))
+        );
+        assert_eq!(
+            read(&[
+                "--allow",
+                "*:/var/log",
+                "--allow-list=/srv, web1:/var/log,",
+                "--allow=${user_config.allow}",
+                "--allow-list=${user_config.allow}",
+            ]),
+            Ok(Wanted::Serve(Options {
+                allow: vec!["*:/var/log".into(), "/srv".into(), "web1:/var/log".into()],
+                ..Options::default()
+            }))
         );
         assert_eq!(read(&["--help"]), Ok(Wanted::Help));
         for wrong in [

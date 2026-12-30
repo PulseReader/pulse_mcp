@@ -149,12 +149,14 @@ fn expanded(path: &str) -> PathBuf {
     }
 }
 
+#[derive(Clone)]
 pub struct OneFile {
     pub folder: PathBuf,
     pub name: String,
     target: PathBuf,
 }
 
+#[derive(Clone)]
 pub struct Remote {
     pub label: String,
     pub server: Server,
@@ -163,11 +165,32 @@ pub struct Remote {
 
 impl Remote {
     pub fn inside(&self, path: &str) -> bool {
-        path == self.path
-            || path
-                .strip_prefix(self.path.trim_end_matches('/'))
-                .is_some_and(|rest| rest.starts_with('/'))
+        within(&self.path, path)
     }
+}
+
+fn within(folder: &str, path: &str) -> bool {
+    path == folder
+        || path
+            .strip_prefix(folder.trim_end_matches('/'))
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn same(a: &Server, b: &Server) -> bool {
+    a.host.eq_ignore_ascii_case(&b.host) && a.port == b.port && a.user == b.user
+}
+
+#[derive(Clone)]
+pub enum Allowed {
+    Here(PathBuf),
+    On(Remote),
+    Anywhere(String),
+}
+
+pub enum Adding {
+    Folder { path: PathBuf, new: bool },
+    File { path: PathBuf, new: bool },
+    Server { held: Remote, new: bool },
 }
 
 pub enum Found {
@@ -176,17 +199,23 @@ pub enum Found {
     Name(String),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Access {
     pub folders: Vec<PathBuf>,
     pub files: Vec<OneFile>,
     pub remote: Vec<Remote>,
+    pub allowed: Vec<Allowed>,
     pub left_out: Vec<String>,
     local: LocalFiles,
 }
 
 impl Access {
-    pub fn new(paths: &[String], servers: &[String], client: &SshClient) -> Result<Self, String> {
+    pub fn new(
+        paths: &[String],
+        servers: &[String],
+        allow: &[String],
+        client: &SshClient,
+    ) -> Result<Self, String> {
         let mut access = Self::default();
         for path in paths {
             access.allow(path);
@@ -209,10 +238,173 @@ impl Access {
                 path,
             });
         }
+        for text in allow {
+            access.permit(text, client)?;
+        }
         Ok(access)
     }
 
-    fn allow(&mut self, path: &str) {
+    fn permit(&mut self, text: &str, client: &SshClient) -> Result<(), String> {
+        let text = text.trim();
+        if let Some((label, target, path)) = remote(text) {
+            let rule = if target.host != "*" {
+                Allowed::On(Remote {
+                    label: label.into(),
+                    server: target.server(client),
+                    path,
+                })
+            } else if target.user.is_none() && target.port.is_none() {
+                Allowed::Anywhere(path)
+            } else {
+                return Err(format!(
+                    "--allow {text}: * stands for any server and takes no user or port."
+                ));
+            };
+            self.allowed.push(rule);
+        } else if !text.starts_with(['/', '~', '.']) && text.contains(':') {
+            return Err(format!(
+                "--allow {text} should be a folder here, host:/path or *:/path."
+            ));
+        } else {
+            let path = expanded(text);
+            if !path.exists() {
+                self.left_out
+                    .push(format!("--allow {text}: there’s nothing there yet."));
+            }
+            self.allowed.push(Allowed::Here(path));
+        }
+        Ok(())
+    }
+
+    fn permits_here(&self, path: &Path) -> bool {
+        self.allowed.iter().any(|rule| {
+            let Allowed::Here(place) = rule else {
+                return false;
+            };
+            fs::canonicalize(place).is_ok_and(|real| path.starts_with(real))
+                || place
+                    .parent()
+                    .zip(place.file_name())
+                    .is_some_and(|(parent, name)| {
+                        fs::canonicalize(parent)
+                            .is_ok_and(|parent| path.starts_with(parent.join(name)))
+                    })
+        })
+    }
+
+    fn permits_server(
+        &self,
+        label: &str,
+        server: &Server,
+        path: &str,
+        client: &SshClient,
+        program: &str,
+    ) -> Result<(), String> {
+        let mut unsigned = false;
+        for rule in &self.allowed {
+            match rule {
+                Allowed::On(held) if same(&held.server, server) && held.inside(path) => {
+                    return Ok(());
+                }
+                Allowed::Anywhere(folder) if within(folder, path) => {
+                    if client.trusts(server) {
+                        return Ok(());
+                    }
+                    unsigned = true;
+                }
+                _ => {}
+            }
+        }
+        Err(if unsigned {
+            format!(
+                "This computer hasn’t accepted the key of {label} yet, so it wasn’t contacted. The user can run `{program} login {label}` in a terminal, then ask again."
+            )
+        } else {
+            not_allowed(&format!("{label}:{path}"))
+        })
+    }
+
+    pub fn wanted(
+        &self,
+        location: &str,
+        client: &SshClient,
+        program: &str,
+    ) -> Result<Adding, String> {
+        let location = location.trim();
+        if location.starts_with(['/', '~']) {
+            return self.wanted_here(location);
+        }
+        let Some((label, target, path)) =
+            remote(location).filter(|(_, target, _)| target.host != "*")
+        else {
+            return Err(format!(
+                "“{location}” isn’t a full path on this computer or host:/path on a server."
+            ));
+        };
+        let mut server = target.server(client);
+        if let Some(held) = self
+            .remote
+            .iter()
+            .find(|held| same(&held.server, &server) && held.inside(&path))
+        {
+            let held = Remote {
+                path,
+                ..held.clone()
+            };
+            return Ok(Adding::Server { held, new: false });
+        }
+        self.permits_server(label, &server, &path, client, program)?;
+        let taken = |held: &Server| held.name == server.name && *held != server;
+        if self.remote.iter().any(|held| taken(&held.server)) || client.known().iter().any(taken) {
+            server.name = format!("{}@{}:{}", server.user, server.name, server.port);
+        }
+        let held = Remote {
+            label: label.into(),
+            server,
+            path,
+        };
+        Ok(Adding::Server { held, new: true })
+    }
+
+    fn wanted_here(&self, location: &str) -> Result<Adding, String> {
+        let given = expanded(location);
+        let failed = |error| format!("{location} can’t be opened: {error}.");
+        let real = fs::canonicalize(&given).map_err(failed)?;
+        if real.is_dir() {
+            let new = !self.folders.iter().any(|root| real.starts_with(root));
+            if new && !self.permits_here(&real) {
+                return Err(not_allowed(location));
+            }
+            return Ok(Adding::Folder { path: real, new });
+        }
+        let (Some(parent), Some(name)) =
+            (given.parent(), given.file_name().and_then(|n| n.to_str()))
+        else {
+            return Err(format!("{location} isn’t a log file."));
+        };
+        let folder = fs::canonicalize(parent).map_err(failed)?;
+        let path = folder.join(name);
+        let new = !(self.allows(&folder, &base_name(name)) && self.allows_file(&real));
+        if new && !(self.permits_here(&real) && self.permits_here(&path)) {
+            return Err(not_allowed(location));
+        }
+        Ok(Adding::File { path, new })
+    }
+
+    pub fn places(&self) -> Vec<String> {
+        self.allowed
+            .iter()
+            .map(|rule| match rule {
+                Allowed::Here(path) => path.display().to_string(),
+                Allowed::On(held) => format!("{}:{}", held.label, held.path),
+                Allowed::Anywhere(folder) => {
+                    format!("{folder} on any server already signed in to")
+                }
+            })
+            .collect()
+    }
+
+    pub fn allow(&mut self, path: &str) {
         let given = expanded(path);
         match fs::canonicalize(&given) {
             Ok(real) if real.is_dir() => self.folders.push(real),
@@ -403,6 +595,17 @@ impl Access {
     }
 }
 
+fn not_allowed(location: &str) -> String {
+    let typed = if location.contains([' ', '*']) {
+        format!("\"{location}\"")
+    } else {
+        location.into()
+    };
+    format!(
+        "pulse-mcp isn’t allowed to add {location}. To allow it, the user can add --allow {typed} to its arguments, or put it under the places Claude may add in the extension’s settings, then restart it."
+    )
+}
+
 fn outside(path: &Path) -> String {
     format!(
         "{} is outside what pulse-mcp may read. It reads only the files, folders and servers in its arguments; list_logs shows them.",
@@ -475,6 +678,76 @@ mod tests {
         };
         assert!(held.inside("/var/log/app") && held.inside("/var/log/app/api.log"));
         assert!(!held.inside("/var/log") && !held.inside("/var/log/apple"));
+    }
+
+    #[test]
+    fn only_allowed_places_can_be_added() {
+        let home = std::env::temp_dir().join(format!("pulse_mcp-allow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        fs::create_dir_all(home.join("more/app")).unwrap();
+        fs::create_dir_all(home.join("elsewhere")).unwrap();
+        fs::write(home.join("more/app/web.log"), "x\n").unwrap();
+        fs::write(home.join("elsewhere/key"), "x\n").unwrap();
+        symlink(home.join("elsewhere/key"), home.join("more/app/trick.log")).unwrap();
+        let home = fs::canonicalize(&home).unwrap();
+        let client = SshClient::at(&home, "me");
+        let rules = [
+            "me@box.invalid:/var/log".to_string(),
+            "*:/srv/logs".to_string(),
+            home.join("more").to_string_lossy().into_owned(),
+        ];
+        let mut access = Access::new(&[], &[], &rules, &client).unwrap();
+        let asked = |access: &Access, location: &str| match access.wanted(location, &client, "mcp")
+        {
+            Ok(Adding::Server { held, new }) => format!("{}:{} {new}", held.label, held.path),
+            Ok(Adding::Folder { new, .. }) => format!("folder {new}"),
+            Ok(Adding::File { new, .. }) => format!("file {new}"),
+            Err(problem) => problem,
+        };
+
+        assert_eq!(
+            asked(&access, "me@box.invalid:/var/log/app/"),
+            "me@box.invalid:/var/log/app true"
+        );
+        for refused in ["root@box.invalid:/var/log", "me@box.invalid:/var/lib"] {
+            let said = asked(&access, refused);
+            assert!(said.contains(&format!("--allow {refused} ")), "{said}");
+        }
+        for unclear in ["me@box.invalid:/var/log/../lib", "*:/srv/logs", "logs/app"] {
+            let said = asked(&access, unclear);
+            assert!(said.contains("isn’t a full path"), "{said}");
+        }
+
+        let said = asked(&access, "me@new.invalid:/srv/logs/a");
+        assert!(said.contains("`mcp login me@new.invalid`"), "{said}");
+        fs::write(
+            home.join(".ssh/known_hosts"),
+            "new.invalid ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIINnuzRPJthyYLZlWIgKYtR+blwXcqyddlF0HGMVtKCM\n",
+        )
+        .unwrap();
+        assert_eq!(
+            asked(&access, "me@new.invalid:/srv/logs/a"),
+            "me@new.invalid:/srv/logs/a true"
+        );
+        assert!(asked(&access, "me@new.invalid:/etc").contains("isn’t allowed"));
+
+        let here = |path: &str| home.join(path).to_string_lossy().into_owned();
+        assert_eq!(asked(&access, &here("more/app")), "folder true");
+        assert_eq!(asked(&access, &here("more/app/web.log")), "file true");
+        for refused in ["more/app/trick.log", "elsewhere", "elsewhere/key"] {
+            let said = asked(&access, &here(refused));
+            assert!(said.contains("isn’t allowed"), "{refused}: {said}");
+        }
+        access.allow(&here("more"));
+        assert_eq!(asked(&access, &here("more/app")), "folder false");
+        assert_eq!(asked(&access, &here("more/app/web.log")), "file false");
+
+        for wrong in ["me@*:/var/log", "*:22:/var", "web1:logs"] {
+            let rules = [wrong.to_string()];
+            assert!(Access::new(&[], &[], &rules, &client).is_err(), "{wrong}");
+        }
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

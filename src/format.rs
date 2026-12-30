@@ -3,7 +3,8 @@ use std::{borrow::Cow, sync::LazyLock};
 use pulse_core::{Clock, DAY, HOUR, LevelSet, Line, MINUTE, Millis, SECOND, Severity, timestamp};
 use regex::{Captures, Regex};
 
-const HIDDEN: &str = "•••";
+use crate::secrets;
+
 const ALREADY_SHOWN: [&str; 9] = [
     "time",
     "ts",
@@ -23,24 +24,6 @@ macro_rules! pattern {
     };
 }
 
-pattern!(
-    KEYED,
-    r#"(?i)\b((?:[a-z0-9]+[_.\-])*(?:password|passwd|pwd|secret|token|api[_\-]?key|authorization|cookie|private[_\-]?key)["']?\s*[:=]\s*["']?)((?:(?:bearer|basic|token)\s+)?)([^\s"',;&}\]]+)"#
-);
-pattern!(
-    SECRET_NAME,
-    r"(?i)(?:^|[_.\-])(?:password|passwd|pwd|secret|token|api[_\-]?key|authorization|cookie|private[_\-]?key)$"
-);
-pattern!(BEARER, r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=\-]{8,}");
-pattern!(
-    JWT,
-    r"\beyJ[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]*"
-);
-pattern!(AWS_KEY, r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b");
-pattern!(
-    URL_PASSWORD,
-    r"\b([a-zA-Z][a-zA-Z0-9+.\-]*://[^/\s:@]*:)[^/\s@]+@"
-);
 pattern!(
     VARIABLE,
     r"(?x)
@@ -136,43 +119,6 @@ pub fn level_label(levels: &LevelSet, severity: &Severity) -> String {
     }
 }
 
-fn secret(key: &str, value: &str) -> bool {
-    let value_lower = value.to_ascii_lowercase();
-    let empty = [
-        "null",
-        "none",
-        "nil",
-        "true",
-        "false",
-        "undefined",
-        "redacted",
-    ];
-    if empty.contains(&value_lower.trim_matches(['<', '>', '[', ']']))
-        || value.chars().all(|c| matches!(c, '*' | '•' | 'x' | 'X'))
-    {
-        return false;
-    }
-    let key = key.to_ascii_lowercase();
-    let always = ["password", "passwd", "pwd", "secret", "cookie", "private"];
-    always.iter().any(|word| key.contains(word))
-        || value.len() >= 20
-        || (value.len() >= 6 && value.bytes().any(|b| b.is_ascii_digit()))
-}
-
-pub fn masked(text: &str) -> String {
-    let text = KEYED.replace_all(text, |found: &Captures| {
-        if secret(&found[1], &found[3]) {
-            format!("{}{}{HIDDEN}", &found[1], &found[2])
-        } else {
-            found[0].to_string()
-        }
-    });
-    let text = BEARER.replace_all(&text, "${1}•••");
-    let text = JWT.replace_all(&text, HIDDEN);
-    let text = AWS_KEY.replace_all(&text, HIDDEN);
-    URL_PASSWORD.replace_all(&text, "${1}•••@").into_owned()
-}
-
 pub struct Style<'a> {
     pub clock: Clock,
     pub levels: &'a LevelSet,
@@ -182,15 +128,15 @@ pub struct Style<'a> {
 impl Style<'_> {
     pub fn text(&self, text: &str) -> String {
         if self.hide_secrets {
-            masked(text)
+            secrets::masked(text)
         } else {
             text.into()
         }
     }
 
     pub fn value(&self, name: &str, value: &str) -> String {
-        if self.hide_secrets && SECRET_NAME.is_match(name) && secret(name, value) {
-            return HIDDEN.into();
+        if self.hide_secrets && secrets::field(name, value) {
+            return secrets::HIDDEN.into();
         }
         let value = self.text(value);
         if value.is_empty() || value.contains([' ', '"', '\n', '\t']) {
@@ -351,37 +297,6 @@ mod tests {
         assert_eq!(at(india, at_nine + 7), "2026-12-22 09:00:00.007");
         assert_eq!(zone(india), "UTC+05:30");
         assert_eq!(zone(Clock::minutes(-90)), "UTC-01:30");
-    }
-
-    #[test]
-    fn secrets_are_hidden_and_ordinary_words_are_not() {
-        for (line, said) in [
-            ("login password=hunter2 ok", "login password=••• ok"),
-            (r#"{"client_secret":"abc"}"#, r#"{"client_secret":"•••"}"#),
-            (
-                "Authorization: Bearer abc123def456",
-                "Authorization: Bearer •••",
-            ),
-            ("x-api-key: 9f8e7d6c5b4a", "x-api-key: •••"),
-            ("sent bearer QWxhZGRpbjpvcGVu", "sent bearer •••"),
-            (
-                "postgres://app:s3cr3t@db:5432/x",
-                "postgres://app:•••@db:5432/x",
-            ),
-            ("key AKIAABCDEFGHIJKLMNOP used", "key ••• used"),
-            ("got eyJhbGciOi.eyJzdWIiOi.sig_x here", "got ••• here"),
-        ] {
-            assert_eq!(masked(line), said);
-        }
-        for line in [
-            "Invalid token: expired",
-            "tokens=5000 token_count=12",
-            "password_reset=true for user 42",
-            "password: <redacted>",
-            "http://db:5432/path",
-        ] {
-            assert_eq!(masked(line), line);
-        }
     }
 
     #[test]

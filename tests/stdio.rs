@@ -131,13 +131,19 @@ fn an_older_client_can_investigate_and_stays_inside_the_folder() {
         .as_array()
         .unwrap()
         .iter()
-        .inspect(|tool| assert_eq!(tool["annotations"]["readOnlyHint"], true))
+        .inspect(|tool| {
+            assert_eq!(
+                tool["annotations"]["readOnlyHint"],
+                tool["name"] != "add_source"
+            )
+        })
         .filter_map(|tool| tool["name"].as_str())
         .collect();
     names.sort();
     assert_eq!(
         names,
         [
+            "add_source",
             "group_matches",
             "list_logs",
             "log_overview",
@@ -199,6 +205,61 @@ fn an_older_client_can_investigate_and_stays_inside_the_folder() {
         let (failed, said) = client.call("log_overview", json!({ "log": refused }));
         assert!(failed && said.contains("outside"), "{said}");
     }
+
+    client.finish();
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn places_the_user_allowed_can_be_added_while_chatting() {
+    let base = logs("adding");
+    let more = base.join("more");
+    fs::create_dir_all(more.join("svc")).unwrap();
+    fs::write(
+        more.join("svc/web.log"),
+        "2026-12-22 10:00:00 ERROR upstream refused\n",
+    )
+    .unwrap();
+    let folder = base.join("logs");
+    let mut client = Client::start(&[folder.to_str().unwrap(), "--allow", more.to_str().unwrap()]);
+    client.request(
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "1" } }),
+    );
+    client.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+
+    let (failed, listed) = client.call("list_logs", json!({}));
+    assert!(
+        !failed && !listed.contains("web.log") && listed.contains("add_source can also add"),
+        "{listed}"
+    );
+    let (failed, said) = client.call("log_overview", json!({ "log": more.join("svc/web.log") }));
+    assert!(failed && said.contains("outside"), "{said}");
+    for refused in [base.join("outside.log"), PathBuf::from("/etc")] {
+        let (failed, said) = client.call("add_source", json!({ "location": refused }));
+        assert!(failed && said.contains("--allow"), "{said}");
+    }
+
+    let (failed, added) = client.call("add_source", json!({ "location": more.join("svc") }));
+    assert!(
+        !failed && added.starts_with("Added.") && added.contains("web.log"),
+        "{added}"
+    );
+    let (failed, found) = client.call(
+        "search_logs",
+        json!({ "log": "web.log", "query": "refused" }),
+    );
+    assert!(!failed && found.contains("upstream refused"), "{found}");
+    let (failed, again) = client.call(
+        "add_source",
+        json!({ "location": more.join("svc/web.log") }),
+    );
+    assert!(
+        !failed && again.starts_with("That can already be read."),
+        "{again}"
+    );
+    let (_, listed) = client.call("list_logs", json!({}));
+    assert!(listed.contains("web.log"), "{listed}");
 
     client.finish();
     fs::remove_dir_all(base).unwrap();
