@@ -1,0 +1,60 @@
+{
+  "manifest_version": "0.3",
+  "name": "pulsereader",
+  "display_name": "PulseReader Logs",
+  "version": "__VERSION__",
+  "description": "Search and investigate log files on this computer and on SSH servers. Read only.",
+  "long_description": "Claude can list your logs, see an overview, search them, group repeated errors and read the lines around one. It never changes them. The lines it reads are sent to Claude, with common passwords and tokens hidden.",
+  "author": {
+    "name": "PulseReader"
+  },
+  "icon": "icon.png",
+  "server": {
+    "type": "binary",
+    "entry_point": "server/pulse-mcp",
+    "mcp_config": {
+      "command": "${__dirname}/server/pulse-mcp",
+      "args": [
+        "--ssh-list=${user_config.servers}",
+        "--",
+        "${user_config.folders}",
+        "${user_config.files}"
+      ]
+    }
+  },
+  "tools": [
+    { "name": "list_logs", "description": "The logs that can be read" },
+    { "name": "log_overview", "description": "Lines, time covered, levels, files and an error timeline" },
+    { "name": "search_logs", "description": "Find lines by text, pattern, field, level and time" },
+    { "name": "read_around", "description": "The lines before and after one line" },
+    { "name": "group_matches", "description": "Which errors repeat, and when" }
+  ],
+  "user_config": {
+    "folders": {
+      "type": "directory",
+      "title": "Log folders",
+      "description": "Claude can read the logs in these folders.",
+      "multiple": true,
+      "required": false,
+      "default": []
+    },
+    "files": {
+      "type": "file",
+      "title": "Single log files",
+      "description": "Claude can read these files and their rotated copies.",
+      "multiple": true,
+      "required": false,
+      "default": []
+    },
+    "servers": {
+      "type": "string",
+      "title": "Log folders on SSH servers",
+      "description": "For example web1:/var/log/myapp. Separate several with commas.",
+      "required": false,
+      "default": ""
+    }
+  },
+  "compatibility": {
+    "platforms": ["__PLATFORM__"]
+  }
+}

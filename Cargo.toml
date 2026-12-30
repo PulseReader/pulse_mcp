@@ -1,0 +1,27 @@
+[package]
+name = "pulse_mcp"
+version = "0.1.0"
+edition = "2024"
+description = "An MCP server that lets an AI read and search logs through the PulseReader engine"
+publish = false
+
+[[bin]]
+name = "pulse-mcp"
+path = "src/main.rs"
+
+[dependencies]
+pulse_core = { git = "ssh://git@github.com/PulseReader/pulse_core.git", branch = "main" }
+pulse_engine = { git = "ssh://git@github.com/PulseReader/pulse_engine.git", branch = "main" }
+pulse_parsers = { git = "ssh://git@github.com/PulseReader/pulse_parser.git", branch = "main" }
+pulse_sources = { git = "ssh://git@github.com/PulseReader/pulse_sources.git", branch = "main" }
+pulse_ssh = { git = "ssh://git@github.com/PulseReader/pulse_ssh.git", branch = "main" }
+async-channel = "2"
+libc = "0.2"
+regex = "1"
+rmcp = { version = "3", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+serde_json = "1"

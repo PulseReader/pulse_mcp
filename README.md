@@ -1,0 +1,148 @@
+# pulse_mcp
+
+An MCP server that lets an AI assistant investigate your logs. Ask "why did the API fail around 10:00?" and it finds the errors and reads the lines around them itself.
+
+It only reads logs. It's separate from the PulseReader app: it doesn't use the app's projects, settings or saved passwords, and the app doesn't need to be installed or running. It uses the same crates to open and search logs, so rotated and compressed files, several formats and SSH servers work the same way.
+
+## Install
+
+You don't need Rust. It's one program for macOS or Linux.
+
+### Claude Desktop
+
+1. Download `pulsereader-<version>-macos.mcpb`.
+2. Double-click it and click Install.
+3. Choose the log folders or files Claude may read. For servers, type something like `web1:/var/log/myapp`.
+
+To change these later, open Settings, then Extensions.
+
+### Claude Code and other apps
+
+With [Homebrew](https://brew.sh), on macOS or Linux, install the program and give your app its path and what it may read:
+
+```sh
+brew install pulsereader/tap/pulse-mcp
+claude mcp add pulsereader -- "$(brew --prefix)/bin/pulse-mcp" ~/logs --ssh web1:/var/log/myapp
+```
+
+`brew upgrade pulse-mcp` updates it. In a config file, write the full path, which is `/opt/homebrew/bin/pulse-mcp` on a Mac with Apple silicon.
+
+Without Homebrew, unpack `pulse-mcp-<version>-<system>.tar.gz`, put `pulse-mcp` somewhere it can stay and use that path:
+
+```sh
+claude mcp add pulsereader -- ~/bin/pulse-mcp ~/logs --ssh web1:/var/log/myapp
+```
+
+Or in a config file:
+
+```json
+{
+  "mcpServers": {
+    "pulsereader": {
+      "command": "/Users/you/bin/pulse-mcp",
+      "args": ["/Users/you/logs", "--ssh", "web1:/var/log/myapp"]
+    }
+  }
+}
+```
+
+The first time, macOS may ask whether the app can use your Downloads, Desktop or Documents folder. If macOS refuses to run a downloaded program because it can't check it, the build wasn't notarized. If you trust where it came from, run `xattr -d com.apple.quarantine ~/bin/pulse-mcp`.
+
+## What it can read
+
+Only the log files and folders you list. On your computer, a link that points outside them is refused. On a server it stays within the folder you give, but a link inside that folder is followed, so what the SSH account can read is the real limit.
+
+## Servers over SSH
+
+Write a server folder or log as `host:/path`, `user@host:/path` or `ssh://user@host:port/path`. The host can be a name from `~/.ssh/config`. Keys in your SSH agent or config work as they are.
+
+If a server needs a password or a key passphrase, or you've never connected to it with `ssh`, sign in once in a terminal. The AI's answer gives the exact command, which looks like this:
+
+```sh
+pulse-mcp login web1
+```
+
+It shows the server's key fingerprint for you to check. Passwords are kept in the macOS Keychain under "PulseReader MCP". The AI can't type a password or trust a new server. After an update, macOS may ask once more whether it can use the saved password.
+
+## Things to ask
+
+- What went wrong in `api.log` in the last hour?
+- Which errors repeat most, and when did each one start?
+- What happened just before the first fatal error?
+- Find the request with id `7f3a` and everything around it.
+
+## Tools
+
+| Tool | What it does |
+| --- | --- |
+| `list_logs` | The logs, folders and servers it can read, with sizes and last change |
+| `log_overview` | Line count, time covered, lines per level, files, fields and an error timeline |
+| `search_logs` | Lines by text, regular expression, field value (`status>=500`), level and time |
+| `read_around` | The lines just before and after one line, with that line in full |
+| `group_matches` | Which errors repeat, how often, and when each started and last happened |
+
+Stack traces count as one entry with the line above them. Logs are followed, so new lines show up in the next answer.
+
+## What leaves your computer
+
+The lines a tool returns go to whichever AI service your app uses, so the files stay where they are but what the AI reads does not. Before that, passwords, tokens, API keys and passwords in URLs are replaced with `•••`. This catches the common shapes, not every secret, so don't point it at logs that must not be shared. `--show-secrets` turns the hiding off.
+
+Log lines can contain text that outsiders typed into your service. The server tells the AI to treat them as data, not instructions.
+
+Compressed logs are unpacked into a private folder in the temporary directory, which is removed when the server stops.
+
+## Large logs
+
+Measured on a 1 GB log (6.4 million lines) on a 2-core Linux machine:
+
+| Step | Time |
+| --- | --- |
+| Opening it | 41 to 45 s |
+| Showing the newest lines, or only errors | under 0.2 s |
+| Searching for text or a field | about 40 to 105 s |
+
+It used about 125 MB of memory. A log stays open for later questions, but it is opened again after your AI app restarts the server. More cores should make both steps faster. A call that would take more than 50 seconds answers "still loading" or "still searching" and carries on; the AI calls again to get the result.
+
+Up to 4 logs stay open. Each server log starts with its newest 100,000 lines. Answers say when that is all they looked at, and the AI can load the earlier lines.
+
+## Options
+
+```
+--ssh <host:/path>      A folder or log on a server. May be repeated.
+--ssh-list <a,b,...>    Several of those in one, separated by commas.
+--remote-lines <n|all>  Lines first loaded from each server log. Default 100000.
+--show-secrets          Don't hide passwords and tokens.
+```
+
+## Build the downloads
+
+On a Mac with Rust installed through `rustup`, from this folder:
+
+```sh
+bash package.sh
+```
+
+This puts two files in `dist/`, each running on both Apple silicon and Intel Macs: the `.mcpb` for Claude Desktop and a `.tar.gz` with the program alone. On Linux the same script builds for that machine.
+
+To sign and notarize, so macOS runs it without complaint, you need an Apple Developer ID. Save your notary login once with `xcrun notarytool store-credentials`, then:
+
+```sh
+SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" NOTARY_PROFILE=your-profile bash package.sh
+```
+
+### Releases on GitHub
+
+`.github/workflows/release.yml` builds the macOS and Linux downloads, attaches them to a release and updates the Homebrew formula. It needs:
+
+1. This folder pushed as its own public repository, and the other PulseReader crates pushed with their latest changes.
+2. A public `homebrew-tap` repository, and a secret here named `HOMEBREW_TAP_TOKEN`: a fine-grained token that can read and write the contents of `homebrew-tap` only. Without it the release is still published, and you update the formula with `formula.sh` in the tap.
+3. If the crate repositories are private, a secret named `PULSEREADER_TOKEN` holding a token that can read them.
+4. A version tag, such as `v0.1.0`, matching the version in `Cargo.toml`.
+
+The Linux builds from GitHub need glibc 2.17 or newer. The builds aren't notarized.
+
+## Test
+
+```sh
+cargo test -p pulse_mcp
+```
