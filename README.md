@@ -1,8 +1,45 @@
-# pulse_mcp
+<p align="center">
+  <img src="docs/logo.svg" alt="PulseReader logo" width="96">
+</p>
 
-An MCP server that lets an AI assistant investigate your logs. Ask "why did the API fail around 10:00?" and it finds the errors and reads the lines around them itself.
+<h1 align="center">pulse_mcp</h1>
+
+<p align="center">An MCP server that lets an AI assistant investigate your logs.</p>
+
+Ask "why did the API fail around 10:00?" and it finds the errors and reads the lines around them itself.
 
 It only reads logs. It's separate from the PulseReader app: it doesn't use the app's projects, settings or saved passwords, and the app doesn't need to be installed or running. It uses the same crates to open and search logs, so rotated and compressed files, several formats and SSH servers work the same way.
+
+## Example
+
+These are real answers from two of its tools on a folder of made-up logs. First `group_matches`, asked for errors in `api.log`:
+
+```text
+324 lines match. 2 groups, the largest first. Times are UTC+00:00.
+
+1. 312 lines, worst error: payment gateway timeout after <n> ms
+   first 2026-12-30 10:12:03, last 2026-12-30 10:18:59
+   newest: L1 2026-12-30 10:18:59.594 ERROR payment gateway timeout after 3000 ms status=504 latency_ms=3083 order=OR-10600 request_id=req-1615f1
+
+2. 12 lines, worst error: card was declined
+   first 2026-12-30 09:30:30, last 2026-12-30 10:03:49
+   newest: L2 2026-12-30 10:03:49.406 ERROR card was declined status=402 order=OR-10822 request_id=req-f5d70c
+```
+
+Then `search_logs`, for warnings and worse from 10:11 to 10:13, shows what led up to the first timeout:
+
+```text
+120 lines match. Showing 6, oldest first. Times are UTC+00:00.
+
+L3 2026-12-30 10:11:49.654 WARN slow query on orders latency_ms=719 request_id=req-d8f3fb
+L4 2026-12-30 10:11:57.929 WARN slow query on orders latency_ms=1090 request_id=req-cabd47
+L5 2026-12-30 10:12:03.025 ERROR payment gateway timeout after 3000 ms status=504 latency_ms=3055 order=OR-10893 request_id=req-708637
+L6 2026-12-30 10:12:03.283 ERROR payment gateway timeout after 3000 ms status=504 latency_ms=3008 order=OR-10751 request_id=req-047a35
+L7 2026-12-30 10:12:04.008 ERROR payment gateway timeout after 3000 ms status=504 latency_ms=3064 order=OR-10810 request_id=req-599b6f
+L8 2026-12-30 10:12:04.549 ERROR payment gateway timeout after 3000 ms status=504 latency_ms=3051 order=OR-10852 request_id=req-6c9f63
+
+Newer matches: after="L8".
+```
 
 ## Install
 
