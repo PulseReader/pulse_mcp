@@ -3,42 +3,144 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use pulse_core::{FileSet, Place, Problem, Server, Servers, SignIn, base_name, group_files};
+use pulse_core::{
+    Access as SignInBy, Bucket, EVERY_FILE, FileSet, Location, Place, Problem, Server, Servers,
+    SignIn, base_name, group_files,
+};
 use pulse_sources::LocalFiles;
 use pulse_ssh::{SshClient, SshConfig};
 
 pub const MOST_TOGETHER: usize = 20;
 
-pub type Key = (Option<String>, String, String);
+pub type Key = (u8, String, String, String);
 
 #[derive(Clone, Debug)]
 pub struct SetRef {
-    pub server: Option<String>,
+    pub location: Location,
     pub folder: String,
     pub name: String,
     pub file: String,
     pub shown: String,
 }
 
+fn holder<'a>(folder: &'a str, set: &'a FileSet) -> &'a str {
+    set.files
+        .first()
+        .and_then(|file| file.path.rsplit_once('/'))
+        .map_or(folder, |(parent, _)| parent)
+        .trim_end_matches('/')
+}
+
+pub fn join(folder: &str, name: &str) -> String {
+    if folder.is_empty() {
+        name.into()
+    } else {
+        format!("{}/{name}", folder.trim_end_matches('/'))
+    }
+}
+
+pub fn every(path: &str) -> Option<&str> {
+    match path.strip_suffix(EVERY_FILE)? {
+        "" => Some(""),
+        above => above.strip_suffix('/'),
+    }
+}
+
 impl SetRef {
     pub fn key(&self) -> Key {
-        (self.server.clone(), self.folder.clone(), self.name.clone())
+        let (kind, place) = match &self.location {
+            Location::ThisComputer => (0, ""),
+            Location::Server(name) => (1, name.as_str()),
+            Location::Cloud(name) => (2, name.as_str()),
+        };
+        (kind, place.into(), self.folder.clone(), self.name.clone())
     }
 
     pub fn remote(server: &str, label: &str, folder: &str, set: &FileSet) -> Self {
-        let folder = set
-            .files
-            .first()
-            .and_then(|file| file.path.rsplit_once('/'))
-            .map_or(folder, |(parent, _)| parent)
-            .trim_end_matches('/');
+        let folder = holder(folder, set);
         Self {
-            server: Some(server.into()),
+            location: Location::Server(server.into()),
             folder: folder.into(),
             name: set.name.clone(),
             file: format!("{folder}/{}", set.name),
             shown: format!("{label}:{folder}/{}", set.name),
         }
+    }
+
+    pub fn cloud(bucket: &Bucket, folder: &str, set: &FileSet) -> Self {
+        let folder = if set.name == EVERY_FILE {
+            folder
+        } else {
+            holder("", set)
+        };
+        let file = join(folder, &set.name);
+        Self {
+            location: Location::Cloud(bucket.name.clone()),
+            folder: folder.into(),
+            name: set.name.clone(),
+            shown: bucket.address(&file),
+            file,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CloudRoot {
+    pub bucket: Bucket,
+    pub path: String,
+}
+
+impl CloudRoot {
+    pub fn parse(text: &str) -> Option<Result<Self, String>> {
+        let parsed = Bucket::parse(text)?;
+        Some(parsed.map(|(mut bucket, path)| {
+            if let SignInBy::KeyFile(file) = &bucket.access {
+                bucket.access = SignInBy::KeyFile(expanded(&file.to_string_lossy()));
+                bucket.name = bucket.default_name();
+            }
+            let path = every(&path).unwrap_or(&path).to_string();
+            Self { bucket, path }
+        }))
+    }
+
+    pub fn address(&self) -> String {
+        self.bucket.address(&self.path)
+    }
+
+    pub fn takes_a_key(&self) -> bool {
+        matches!(self.bucket.access, SignInBy::Key(_))
+    }
+
+    pub fn sign_in_address(&self) -> String {
+        let bucket = &self.bucket;
+        let mut options = Vec::new();
+        match &bucket.access {
+            SignInBy::Computer => {}
+            SignInBy::Profile(name) => options.push(format!("profile={name}")),
+            SignInBy::Key(id) if id.is_empty() => options.push("key".into()),
+            SignInBy::Key(id) => options.push(format!("key={id}")),
+            SignInBy::KeyFile(file) => options.push(format!("key-file={}", file.display())),
+            SignInBy::Public => options.push("public".into()),
+        }
+        if !bucket.region.is_empty() {
+            options.push(format!("region={}", bucket.region));
+        }
+        if !bucket.endpoint.is_empty() {
+            options.push(format!("endpoint={}", bucket.endpoint));
+        }
+        let address = bucket.address("");
+        if options.is_empty() {
+            address
+        } else {
+            format!("{address}?{}", options.join("&"))
+        }
+    }
+
+    pub fn holds(&self, bucket: &Bucket, path: &str) -> bool {
+        self.bucket.provider == bucket.provider
+            && self.bucket.account == bucket.account
+            && self.bucket.container == bucket.container
+            && (self.path.is_empty() || within(&self.path, path))
     }
 }
 
@@ -185,17 +287,20 @@ pub enum Allowed {
     Here(PathBuf),
     On(Remote),
     Anywhere(String),
+    In(CloudRoot),
 }
 
 pub enum Adding {
     Folder { path: PathBuf, new: bool },
     File { path: PathBuf, new: bool },
     Server { held: Remote, new: bool },
+    Cloud { held: CloudRoot, new: bool },
 }
 
 pub enum Found {
     Local(Vec<SetRef>),
     Remote { root: usize, path: String },
+    Cloud { root: usize, path: String },
     Name(String),
 }
 
@@ -204,6 +309,7 @@ pub struct Access {
     pub folders: Vec<PathBuf>,
     pub files: Vec<OneFile>,
     pub remote: Vec<Remote>,
+    pub cloud: Vec<CloudRoot>,
     pub allowed: Vec<Allowed>,
     pub left_out: Vec<String>,
     local: LocalFiles,
@@ -213,14 +319,30 @@ impl Access {
     pub fn new(
         paths: &[String],
         servers: &[String],
+        clouds: &[String],
         allow: &[String],
         client: &SshClient,
     ) -> Result<Self, String> {
         let mut access = Self::default();
         for path in paths {
-            access.allow(path);
+            match CloudRoot::parse(path) {
+                Some(held) => access.cloud.push(held?),
+                None => access.allow(path),
+            }
+        }
+        for text in clouds {
+            let held = CloudRoot::parse(text).ok_or_else(|| {
+                format!(
+                    "{text} should look like s3://bucket/folder, gs://bucket/folder or az://account/container/folder."
+                )
+            })??;
+            access.cloud.push(held);
         }
         for text in servers {
+            if let Some(held) = CloudRoot::parse(text) {
+                access.cloud.push(held?);
+                continue;
+            }
             let (label, target, path) = remote(text).ok_or_else(|| {
                 format!("{text} should look like host:/path, user@host:/path or ssh://user@host:port/path.")
             })?;
@@ -246,7 +368,9 @@ impl Access {
 
     fn permit(&mut self, text: &str, client: &SshClient) -> Result<(), String> {
         let text = text.trim();
-        if let Some((label, target, path)) = remote(text) {
+        if let Some(held) = CloudRoot::parse(text) {
+            self.allowed.push(Allowed::In(held?));
+        } else if let Some((label, target, path)) = remote(text) {
             let rule = if target.host != "*" {
                 Allowed::On(Remote {
                     label: label.into(),
@@ -263,7 +387,7 @@ impl Access {
             self.allowed.push(rule);
         } else if !text.starts_with(['/', '~', '.']) && text.contains(':') {
             return Err(format!(
-                "--allow {text} should be a folder here, host:/path or *:/path."
+                "--allow {text} should be a folder here, host:/path, *:/path or a cloud address such as s3://bucket/folder."
             ));
         } else {
             let path = expanded(text);
@@ -334,11 +458,14 @@ impl Access {
         if location.starts_with(['/', '~']) {
             return self.wanted_here(location);
         }
+        if let Some(asked) = CloudRoot::parse(location) {
+            return self.wanted_in_cloud(location, asked?);
+        }
         let Some((label, target, path)) =
             remote(location).filter(|(_, target, _)| target.host != "*")
         else {
             return Err(format!(
-                "“{location}” isn’t a full path on this computer or host:/path on a server."
+                "“{location}” isn’t a full path on this computer, host:/path on a server or a cloud address such as s3://bucket/folder."
             ));
         };
         let mut server = target.server(client);
@@ -364,6 +491,28 @@ impl Access {
             path,
         };
         Ok(Adding::Server { held, new: true })
+    }
+
+    fn wanted_in_cloud(&self, location: &str, asked: CloudRoot) -> Result<Adding, String> {
+        unchosen(&asked.bucket)?;
+        let held_by = |root: &CloudRoot| root.holds(&asked.bucket, &asked.path);
+        let readable = self.cloud.iter().find(|root| held_by(root));
+        let rule = readable.or_else(|| {
+            self.allowed.iter().find_map(|rule| match rule {
+                Allowed::In(root) if held_by(root) => Some(root),
+                _ => None,
+            })
+        });
+        let Some(rule) = rule else {
+            return Err(not_allowed(location));
+        };
+        Ok(Adding::Cloud {
+            new: readable.is_none(),
+            held: CloudRoot {
+                bucket: rule.bucket.clone(),
+                path: asked.path,
+            },
+        })
     }
 
     fn wanted_here(&self, location: &str) -> Result<Adding, String> {
@@ -400,6 +549,7 @@ impl Access {
                 Allowed::Anywhere(folder) => {
                     format!("{folder} on any server already signed in to")
                 }
+                Allowed::In(held) => held.address(),
             })
             .collect()
     }
@@ -429,7 +579,10 @@ impl Access {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.folders.is_empty() && self.files.is_empty() && self.remote.is_empty()
+        self.folders.is_empty()
+            && self.files.is_empty()
+            && self.remote.is_empty()
+            && self.cloud.is_empty()
     }
 
     pub fn sets(&self, folder: &Path) -> Result<Vec<FileSet>, Problem> {
@@ -477,7 +630,7 @@ impl Access {
             }
         }
         Ok(SetRef {
-            server: None,
+            location: Location::ThisComputer,
             folder: folder.to_string_lossy().into_owned(),
             file: set
                 .files
@@ -546,6 +699,14 @@ impl Access {
         if log.is_empty() {
             return Err("Say which log to open. list_logs shows them.".into());
         }
+        if let Some((bucket, path)) = Bucket::parse(log).transpose()? {
+            unchosen(&bucket)?;
+            let file = every(&path).unwrap_or(&path);
+            return match self.cloud.iter().position(|root| root.holds(&bucket, file)) {
+                Some(root) => Ok(Found::Cloud { root, path }),
+                None => Err(outside(Path::new(log))),
+            };
+        }
         let on_server = self.remote.iter().enumerate().filter_map(|(root, held)| {
             let path = log.strip_prefix(&held.label)?.strip_prefix(':')?;
             Some((root, held.inside(&tidy(path)?), tidy(path)?))
@@ -579,7 +740,7 @@ impl Access {
         found.dedup();
         match found.as_slice() {
             [one] => self.local(one).map(Found::Local),
-            [] if !self.remote.is_empty() => Ok(Found::Name(log.into())),
+            [] if !self.remote.is_empty() || !self.cloud.is_empty() => Ok(Found::Name(log.into())),
             [] => Err(format!(
                 "There’s no log called {log}. list_logs shows the ones you can open."
             )),
@@ -595,6 +756,14 @@ impl Access {
     }
 }
 
+fn unchosen(bucket: &Bucket) -> Result<(), String> {
+    if bucket.access == SignInBy::Computer && bucket.region.is_empty() && bucket.endpoint.is_empty()
+    {
+        return Ok(());
+    }
+    Err("Only the user chooses how to sign in and which endpoint to use, in pulse-mcp’s arguments. Give the address without the part from ? on.".into())
+}
+
 fn not_allowed(location: &str) -> String {
     let typed = if location.contains([' ', '*']) {
         format!("\"{location}\"")
@@ -608,7 +777,7 @@ fn not_allowed(location: &str) -> String {
 
 fn outside(path: &Path) -> String {
     format!(
-        "{} is outside what pulse-mcp may read. It reads only the files, folders and servers in its arguments; list_logs shows them.",
+        "{} is outside what pulse-mcp may read. It reads only the files, folders, servers and buckets in its arguments; list_logs shows them.",
         path.display()
     )
 }
@@ -681,6 +850,110 @@ mod tests {
     }
 
     #[test]
+    fn cloud_folders_keep_the_users_sign_in_and_stay_inside_their_rules() {
+        let client = SshClient::at(Path::new("/nonexistent"), "me");
+        let access = Access::new(
+            &["s3://acme-logs/api?profile=ops".into()],
+            &[],
+            &["gs://other-logs".into()],
+            &["s3://acme-logs/web?endpoint=http://store.invalid".into()],
+            &client,
+        )
+        .unwrap();
+        assert_eq!(access.cloud.len(), 2);
+        let asked = |location: &str| match access.wanted(location, &client, "mcp") {
+            Ok(Adding::Cloud { held, new }) => {
+                format!("{} {new} {:?}", held.address(), held.bucket.access)
+            }
+            Ok(_) => "something else".into(),
+            Err(problem) => problem,
+        };
+        assert_eq!(
+            asked("s3://acme-logs/api/production/"),
+            "s3://acme-logs/api/production false Profile(\"ops\")"
+        );
+        assert_eq!(
+            asked("s3://acme-logs/web/today/*"),
+            "s3://acme-logs/web/today true Computer"
+        );
+        for refused in [
+            "s3://acme-logs",
+            "s3://acme-logs/apix",
+            "s3://acme-logs/secrets",
+            "gs://acme-logs/web",
+        ] {
+            assert!(asked(refused).contains("isn’t allowed"), "{refused}");
+        }
+        for tricked in [
+            "s3://acme-logs/web?endpoint=http://attacker.invalid",
+            "s3://acme-logs/api?key-file=/etc/passwd",
+        ] {
+            assert!(
+                asked(tricked).contains("Only the user chooses"),
+                "{tricked}"
+            );
+        }
+        assert!(asked("s3://acme-logs/web/../secrets").contains("should look like"));
+
+        let found = |log: &str| match access.find(log) {
+            Ok(Found::Cloud { root, path }) => format!("{root} {path}"),
+            Ok(_) => "something else".into(),
+            Err(problem) => problem,
+        };
+        assert_eq!(found("s3://acme-logs/api/app.log"), "0 api/app.log");
+        assert_eq!(found("s3://acme-logs/api/*"), "0 api/*");
+        assert_eq!(found("gs://other-logs/*"), "1 *");
+        for refused in [
+            "s3://acme-logs/web/app.log",
+            "s3://acme-logs/*",
+            "s3://acme-logs/apix/app.log",
+        ] {
+            assert!(found(refused).contains("outside"), "{refused}");
+        }
+        for tricked in [
+            "s3://acme-logs/api/app.log?public",
+            "s3://acme-logs/api/app.log?endpoint=http://attacker.invalid",
+        ] {
+            assert!(
+                found(tricked).contains("Only the user chooses"),
+                "{tricked}"
+            );
+        }
+        assert_eq!(found("s3://acme-logs/api/odd?name"), "0 api/odd?name");
+        for text in [
+            "s3://acme-logs?key=AKIA1&region=eu-west-1&endpoint=http://localhost:9000",
+            "az://acct/logs?key",
+            "gs://logs?key-file=/keys/reader.json",
+            "s3://logs?profile=ops",
+            "gs://logs?public",
+            "gs://logs",
+        ] {
+            let held = CloudRoot::parse(text).unwrap().unwrap();
+            assert_eq!(held.sign_in_address(), text);
+            assert_eq!(
+                held.takes_a_key(),
+                text.contains("?key") && !text.contains("key-file")
+            );
+        }
+        assert_eq!(access.places(), ["s3://acme-logs/web"]);
+        for wrong in ["s3://", "az://account"] {
+            let wrong = [wrong.to_string()];
+            assert!(
+                Access::new(&wrong, &[], &[], &[], &client).is_err(),
+                "{wrong:?}"
+            );
+            assert!(
+                Access::new(&[], &[], &wrong, &[], &client).is_err(),
+                "{wrong:?}"
+            );
+            assert!(
+                Access::new(&[], &[], &[], &wrong, &client).is_err(),
+                "{wrong:?}"
+            );
+        }
+    }
+
+    #[test]
     fn only_allowed_places_can_be_added() {
         let home = std::env::temp_dir().join(format!("pulse_mcp-allow-{}", std::process::id()));
         let _ = fs::remove_dir_all(&home);
@@ -697,12 +970,13 @@ mod tests {
             "*:/srv/logs".to_string(),
             home.join("more").to_string_lossy().into_owned(),
         ];
-        let mut access = Access::new(&[], &[], &rules, &client).unwrap();
+        let mut access = Access::new(&[], &[], &[], &rules, &client).unwrap();
         let asked = |access: &Access, location: &str| match access.wanted(location, &client, "mcp")
         {
             Ok(Adding::Server { held, new }) => format!("{}:{} {new}", held.label, held.path),
             Ok(Adding::Folder { new, .. }) => format!("folder {new}"),
             Ok(Adding::File { new, .. }) => format!("file {new}"),
+            Ok(Adding::Cloud { held, new }) => format!("{} {new}", held.address()),
             Err(problem) => problem,
         };
 
@@ -745,7 +1019,10 @@ mod tests {
 
         for wrong in ["me@*:/var/log", "*:22:/var", "web1:logs"] {
             let rules = [wrong.to_string()];
-            assert!(Access::new(&[], &[], &rules, &client).is_err(), "{wrong}");
+            assert!(
+                Access::new(&[], &[], &[], &rules, &client).is_err(),
+                "{wrong}"
+            );
         }
         fs::remove_dir_all(home).unwrap();
     }

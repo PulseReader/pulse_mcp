@@ -9,9 +9,11 @@ use std::{
     time::Duration,
 };
 
+use pulse_cloud::CloudClient;
 use pulse_core::{
-    Answer, Change, Clock, Counts, FileInfo, FileSet, Filter, Keeper, Line, LineId, Load, Location,
-    Overview, Problem, ProblemKind, ProjectId, Server, SessionId, SourceId, Status, Workspace,
+    Answer, Bucket, Change, Clock, Counts, EVERY_FILE, FileInfo, FileSet, Filter, Keeper, Line,
+    LineId, Load, Location, Overview, Problem, ProblemKind, ProjectId, Server, SessionId, SourceId,
+    Status, Workspace,
 };
 use pulse_engine::{Command, Engine, Parts, Update, WINDOW};
 use pulse_sources::LocalFiles;
@@ -39,6 +41,11 @@ pub struct Page {
     pub counts: Counts,
 }
 
+pub struct Listing {
+    pub folders: Vec<String>,
+    pub sets: Vec<FileSet>,
+}
+
 pub struct Opened {
     pub session: SessionId,
     pub sets: Vec<SetRef>,
@@ -48,12 +55,16 @@ pub struct Opened {
     _in_use: Arc<()>,
 }
 
-struct Unsaved(Vec<Server>);
+struct Unsaved {
+    servers: Vec<Server>,
+    buckets: Vec<Bucket>,
+}
 
 impl Keeper for Unsaved {
     fn load(&mut self) -> Result<Workspace, Problem> {
         Ok(Workspace {
-            servers: self.0.clone(),
+            servers: self.servers.clone(),
+            buckets: self.buckets.clone(),
             ..Workspace::default()
         })
     }
@@ -87,8 +98,8 @@ struct Held {
     sessions: HashMap<SessionId, Heard>,
     wanted: HashSet<u64>,
     pages: HashMap<u64, Page>,
-    browsing: bool,
-    folder: Option<Result<(Location, Vec<FileSet>), Problem>>,
+    listing: Option<(Location, String)>,
+    folder: Option<Result<Listing, Problem>>,
     joining: Option<String>,
     joined: Option<Result<(), Problem>>,
     asked: bool,
@@ -170,9 +181,20 @@ impl Held {
             Update::Problem {
                 session: None,
                 problem,
-            } if self.browsing && self.folder.is_none() => self.folder = Some(Err(problem)),
-            Update::Folder { location, sets } if self.browsing => {
-                self.folder = Some(Ok((location, sets)));
+            } if self.listing.is_some() && self.folder.is_none() => {
+                self.folder = Some(Err(problem))
+            }
+            Update::Folder {
+                location,
+                folder,
+                folders,
+                sets,
+            } if self
+                .listing
+                .as_ref()
+                .is_some_and(|(at, inside)| *at == location && *inside == folder) =>
+            {
+                self.folder = Some(Ok(Listing { folders, sets }));
             }
             _ => {}
         }
@@ -228,14 +250,21 @@ pub struct Hub {
 }
 
 impl Hub {
-    pub fn start(zone: Clock, servers: Vec<Server>, server_lines: Option<usize>) -> Self {
+    pub fn start(
+        zone: Clock,
+        servers: Vec<Server>,
+        buckets: Vec<Bucket>,
+        server_lines: Option<usize>,
+    ) -> Self {
         let client = Remembering::new(SshClient::new(), Arc::new(Keyring::new(KEYCHAIN)));
+        let clouds = CloudClient::new(Arc::new(pulse_cloud::Keyring::new(KEYCHAIN)));
         let engine = Engine::start(Parts {
             this_computer: Arc::new(LocalFiles::new()),
             servers: Arc::new(client.without_saving()),
+            clouds: Arc::new(clouds.without_saving()),
             formats: pulse_parsers::built_in(zone),
             zone,
-            keeper: Box::new(Unsaved(servers)),
+            keeper: Box::new(Unsaved { servers, buckets }),
             diagnostics: None,
             window: WINDOW,
         });
@@ -383,7 +412,7 @@ impl Hub {
             .ok_or_else(stuck)?;
         let paths: Vec<PathBuf> = sets
             .iter()
-            .filter(|set| set.server.is_none())
+            .filter(|set| set.location == Location::ThisComputer)
             .map(|set| PathBuf::from(&set.file))
             .collect();
         if !paths.is_empty() {
@@ -393,28 +422,38 @@ impl Hub {
                 load: Load::Everything,
             });
         }
-        let mut remote: HashMap<&str, Vec<FileSet>> = HashMap::new();
+        let mut away: HashMap<&Location, Vec<FileSet>> = HashMap::new();
         for set in sets {
-            if let Some(server) = &set.server {
-                remote.entry(server).or_default().push(FileSet {
-                    name: set.name.clone(),
-                    format: None,
-                    covers: None,
-                    files: vec![FileInfo {
-                        name: set.name.clone(),
-                        path: set.file.clone(),
-                        size: 0,
-                        modified: None,
-                        identity: None,
-                        can_read: true,
-                    }],
-                });
+            if set.location == Location::ThisComputer {
+                continue;
             }
+            if set.name == EVERY_FILE {
+                self.send(Command::AddFolder {
+                    project,
+                    location: set.location.clone(),
+                    folder: set.folder.clone(),
+                    load: self.server_load,
+                });
+                continue;
+            }
+            away.entry(&set.location).or_default().push(FileSet {
+                name: set.name.clone(),
+                format: None,
+                covers: None,
+                files: vec![FileInfo {
+                    name: set.name.clone(),
+                    path: set.file.clone(),
+                    size: 0,
+                    modified: None,
+                    identity: None,
+                    can_read: true,
+                }],
+            });
         }
-        for (server, found) in remote {
+        for (location, found) in away {
             self.send(Command::AddRemote {
                 project,
-                server: server.into(),
+                location: location.clone(),
                 sets: found,
                 load: self.server_load,
             });
@@ -423,14 +462,10 @@ impl Hub {
             .wait(QUICK, |held| {
                 sets.iter()
                     .map(|set| {
-                        let location = set
-                            .server
-                            .clone()
-                            .map_or(Location::ThisComputer, Location::Server);
                         held.workspace
                             .sources_of(project)
                             .find(|source| {
-                                source.location == location
+                                source.location == set.location
                                     && source.folder == set.folder
                                     && source.name == set.name
                             })
@@ -604,7 +639,17 @@ impl Hub {
     pub async fn browse(&self, server: &str, folder: &str) -> Result<Vec<FileSet>, Problem> {
         let _one = self.browsing.lock().await;
         lock(&self.held).asked = false;
-        self.listed(server, folder).await
+        let location = Location::Server(server.into());
+        self.listed(location, server, folder)
+            .await
+            .map(|listing| listing.sets)
+    }
+
+    pub async fn look(&self, bucket: &Bucket, folder: &str) -> Result<Listing, Problem> {
+        let _one = self.browsing.lock().await;
+        lock(&self.held).asked = false;
+        let location = Location::Cloud(bucket.name.clone());
+        self.listed(location, &bucket.address(folder), folder).await
     }
 
     pub async fn reach(&self, server: Server, folder: &str) -> Result<Vec<FileSet>, Problem> {
@@ -620,29 +665,34 @@ impl Hub {
         let joined = self.wait(LOADING, |held| held.joined.take()).await;
         lock(&self.held).joining = None;
         match joined {
-            Some(Ok(())) => self.listed(&name, folder).await,
+            Some(Ok(())) => {
+                let location = Location::Server(name.clone());
+                self.listed(location, &name, folder)
+                    .await
+                    .map(|listing| listing.sets)
+            }
             Some(Err(problem)) => Err(problem),
             None => Err(unanswered(&name)),
         }
     }
 
-    async fn listed(&self, server: &str, folder: &str) -> Result<Vec<FileSet>, Problem> {
+    async fn listed(
+        &self,
+        location: Location,
+        label: &str,
+        folder: &str,
+    ) -> Result<Listing, Problem> {
         {
             let mut held = lock(&self.held);
-            held.browsing = true;
+            held.listing = Some((location.clone(), folder.into()));
             held.folder = None;
         }
-        let location = Location::Server(server.into());
         self.send(Command::Browse {
-            location: location.clone(),
+            location,
             folder: folder.into(),
         });
         let found = self.wait(LOADING, |held| held.folder.take()).await;
-        lock(&self.held).browsing = false;
-        match found {
-            Some(Ok((from, sets))) if from == location => Ok(sets),
-            Some(Err(problem)) => Err(problem),
-            _ => Err(unanswered(server)),
-        }
+        lock(&self.held).listing = None;
+        found.unwrap_or_else(|| Err(unanswered(label)))
     }
 }

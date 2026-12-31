@@ -3,7 +3,7 @@
   "name": "pulsereader",
   "display_name": "PulseReader Logs",
   "version": "__VERSION__",
-  "description": "Search and investigate log files on this computer and on SSH servers. Read only.",
+  "description": "Search and investigate log files on this computer, on SSH servers and in cloud storage. Read only.",
   "long_description": "Claude can list your logs, see an overview, search them, group repeated errors and read the lines around one. When you ask, it can add more logs under places you allow. It never changes them. The lines it reads are sent to Claude, with common passwords and tokens hidden.",
   "author": {
     "name": "PulseReader"
@@ -16,6 +16,7 @@
       "command": "${__dirname}/server/pulse-mcp",
       "args": [
         "--ssh-list=${user_config.servers}",
+        "--cloud-list=${user_config.buckets}",
         "--allow-list=${user_config.allow}",
         "--",
         "${user_config.folders}",
@@ -55,10 +56,17 @@
       "required": false,
       "default": ""
     },
+    "buckets": {
+      "type": "string",
+      "title": "Log folders in cloud storage",
+      "description": "For example s3://bucket/myapp, gs://bucket/myapp or az://account/container/myapp. Separate several with commas.",
+      "required": false,
+      "default": ""
+    },
     "allow": {
       "type": "string",
       "title": "Places Claude may add while you chat",
-      "description": "For example ~/projects, web1:/var/log, or *:/var/log for any server you've signed in to. Separate several with commas.",
+      "description": "For example ~/projects, web1:/var/log, s3://bucket/logs, or *:/var/log for any server you've signed in to. Separate several with commas.",
       "required": false,
       "default": ""
     }

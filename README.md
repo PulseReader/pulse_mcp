@@ -8,7 +8,7 @@
 
 Ask "why did the API fail around 10:00?" and it finds the errors and reads the lines around them itself.
 
-It only reads logs. It's separate from the PulseReader app: it doesn't use the app's projects, settings or saved passwords, and the app doesn't need to be installed or running. It uses the same crates to open and search logs, so rotated and compressed files, several formats and SSH servers work the same way.
+It only reads logs. It's separate from the PulseReader app: it doesn't use the app's projects, settings or saved passwords, and the app doesn't need to be installed or running. It uses the same crates to open and search logs, so rotated and compressed files, several formats, SSH servers and cloud storage work the same way.
 
 ## Example
 
@@ -49,7 +49,7 @@ You don't need Rust. It's one program for macOS or Linux.
 
 1. Download `pulsereader-<version>-macos.mcpb`.
 2. Double-click it and click Install.
-3. Choose the log folders or files Claude may read. For servers, type something like `web1:/var/log/myapp`.
+3. Choose the log folders or files Claude may read. For servers, type something like `web1:/var/log/myapp`, and for cloud storage something like `s3://bucket/myapp`.
 4. Optionally, under "Places Claude may add while you chat", type places such as `~/projects` or `web1:/var/log`. See [Adding more while you chat](#adding-more-while-you-chat).
 
 To change these later, open Settings, then Extensions.
@@ -88,7 +88,7 @@ The first time, macOS may ask whether the app can use your Downloads, Desktop or
 
 ## What it can read
 
-Only the log files and folders you list, and ones the AI adds under places you allow. On your computer, a link that points outside them is refused. On a server it stays within the folder you give, but a link inside that folder is followed, so what the SSH account can read is the real limit.
+Only the log files and folders you list, and ones the AI adds under places you allow. On your computer, a link that points outside them is refused. On a server it stays within the folder you give, but a link inside that folder is followed, so what the SSH account can read is the real limit. In cloud storage it stays under the address you give.
 
 ## Servers over SSH
 
@@ -102,6 +102,40 @@ pulse-mcp login web1
 
 It shows the server's key fingerprint for you to check. Passwords are kept in the macOS Keychain under "PulseReader MCP". The AI can't type a password or trust a new server. After an update, macOS may ask once more whether it can use the saved password.
 
+## Cloud storage
+
+It reads logs in S3 and compatible stores, Google Cloud Storage and Azure Blob Storage, without changing anything there. Give an address on its own or with `--cloud`:
+
+| Address | Where |
+| --- | --- |
+| `s3://bucket/folder` | S3 and compatible stores |
+| `gs://bucket/folder` | Google Cloud Storage |
+| `az://account/container/folder` | Azure Blob Storage |
+
+```sh
+claude mcp add pulsereader -- "$(brew --prefix)/bin/pulse-mcp" s3://acme-logs/api
+```
+
+The AI can open a log, a folder, or `s3://bucket/folder/*` for everything under that folder as one log (the newest 5,000 files).
+
+It uses this computer's sign-in: AWS environment variables, profiles or SSO, the `gcloud` sign-in, or `az login`, and the machine's own role on a cloud server. To sign in another way, add to the address, in quotes:
+
+| Add | Sign-in |
+| --- | --- |
+| `?profile=NAME` | that AWS profile |
+| `?key=ACCESS_KEY_ID` | an S3 access key |
+| `?key` | an Azure account key or SAS token |
+| `?key-file=PATH` | a Google service account key file |
+| `?public` | none, for public buckets |
+
+For a key, sign in once in a terminal. The AI's answer gives the exact command:
+
+```sh
+pulse-mcp login "s3://acme-logs?key=ACCESS_KEY_ID"
+```
+
+The secret is kept in the macOS Keychain under "PulseReader MCP", not in your settings files. For another region or an S3-compatible service, add `&region=...` or `&endpoint=https://...`; for Cloudflare R2 the endpoint is `https://<account id>.r2.cloudflarestorage.com`. The AI can't change the sign-in or the endpoint: it may only give an address inside what you allowed.
+
 ## Adding more while you chat
 
 You can let the AI open more logs in the middle of a chat, without changing the settings each time. Say once which places are fair game, with `--allow`:
@@ -110,6 +144,7 @@ You can let the AI open more logs in the middle of a chat, without changing the 
 | --- | --- |
 | `~/projects` | any folder or log inside it |
 | `web1:/var/log` | any folder or log under `/var/log` on `web1` |
+| `s3://bucket/logs` | any folder or log under `logs` in that bucket, signed in as the rule says |
 | `'*:/var/log'` | the same on any server you've already signed in to |
 
 ```sh
@@ -133,8 +168,8 @@ A rule that names a server, such as `web1:/var/log`, covers it only with the use
 
 | Tool | What it does |
 | --- | --- |
-| `list_logs` | The logs, folders and servers it can read, with sizes and last change |
-| `add_source` | Adds a folder or log, here or on a server, under a place you allowed |
+| `list_logs` | The logs, folders, servers and buckets it can read, with sizes and last change |
+| `add_source` | Adds a folder or log, here, on a server or in cloud storage, under a place you allowed |
 | `log_overview` | Line count, time covered, lines per level, files, fields and an error timeline |
 | `search_logs` | Lines by text, regular expression, field value (`status>=500`), level and time |
 | `read_around` | The lines just before and after one line, with that line in full |
@@ -169,16 +204,18 @@ Measured on a 1 GB log (6.4 million lines) on a 2-core Linux machine:
 
 It used about 125 MB of memory. A log stays open for later questions, but it is opened again after your AI app restarts the server. More cores should make both steps faster. A call that would take more than 50 seconds answers "still loading" or "still searching" and carries on; the AI calls again to get the result.
 
-Up to 4 logs stay open. Each server log starts with its newest 100,000 lines. Answers say when that is all they looked at, and the AI can load the earlier lines.
+Up to 4 logs stay open. Each server or cloud log starts with its newest 100,000 lines. Answers say when that is all they looked at, and the AI can load the earlier lines.
 
 ## Options
 
 ```
 --ssh <host:/path>      A folder or log on a server. May be repeated.
 --ssh-list <a,b,...>    Several of those in one, separated by commas.
+--cloud <address>       A folder or log in cloud storage. May be repeated.
+--cloud-list <a,b,...>  Several of those in one, separated by commas.
 --allow <place>         A place the AI may add while you chat. May be repeated.
 --allow-list <a,b,...>  Several of those in one, separated by commas.
---remote-lines <n|all>  Lines first loaded from each server log. Default 100000.
+--remote-lines <n|all>  Lines first loaded from each server or cloud log. Default 100000.
 --show-secrets          Don't hide passwords and tokens.
 ```
 
