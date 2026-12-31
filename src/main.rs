@@ -11,7 +11,11 @@ use pulse_core::Clock;
 use pulse_ssh::SshClient;
 use rmcp::{ServiceExt, transport::stdio};
 
-use crate::{access::Access, hub::Hub, tools::Logs};
+use crate::{
+    access::{Access, Allowed},
+    hub::Hub,
+    tools::Logs,
+};
 
 pub const KEYCHAIN: &str = "PulseReader MCP";
 
@@ -21,6 +25,7 @@ pulse-mcp lets an AI assistant read and search your logs through MCP.
 Usage:
   pulse-mcp [options] <log file or folder>...
   pulse-mcp login [user@]host[:port]
+  pulse-mcp login <cloud address>
 
 It reads only what you list here, plus what you allow the AI to add, and never
 changes it.
@@ -29,23 +34,36 @@ Options:
   --ssh <host:/path>      A folder or log on a server. May be repeated.
                           user@host:/path and ssh://user@host:port/path work too.
   --ssh-list <a,b,...>    Several of those in one, separated by commas.
+  --cloud <address>       A folder or log in cloud storage: s3://bucket/folder,
+                          gs://bucket/folder or az://account/container/folder.
+                          A cloud address on its own works too. May be repeated.
+  --cloud-list <a,b,...>  Several of those in one, separated by commas.
   --allow <place>         A place the AI may add while you chat: a folder,
-                          host:/path, or '*:/path' for that folder on any
-                          server you've signed in to. May be repeated.
+                          host:/path, a cloud address, or '*:/path' for that
+                          folder on any server you've signed in to. May be
+                          repeated.
   --allow-list <a,b,...>  Several of those in one, separated by commas.
-  --remote-lines <n|all>  Lines first loaded from each server log. Default 100000.
+  --remote-lines <n|all>  Lines first loaded from each server or cloud log.
+                          Default 100000.
   --show-secrets          Don't hide passwords and tokens in what the AI sees.
   -h, --help              Show this.
   -V, --version           Show the version.
 
-login signs in to a server once, in your terminal, so that its key is trusted
-and its password is kept in your keychain.
+Cloud storage uses this computer's sign-in (aws, gcloud or az). Add to the
+address, in quotes: ?profile=NAME, ?key=ACCESS_KEY_ID, ?key (an Azure account
+key or SAS token), ?key-file=PATH or ?public; and &region=... or &endpoint=...
+if needed. The AI can't choose or change these.
+
+login signs in once, in your terminal: to a server, so that its key is trusted
+and its password is kept in your keychain, or to a cloud address with ?key, so
+that its secret key is kept there.
 ";
 
 #[derive(Debug, PartialEq)]
 struct Options {
     paths: Vec<String>,
     servers: Vec<String>,
+    clouds: Vec<String>,
     allow: Vec<String>,
     server_lines: Option<usize>,
     hide_secrets: bool,
@@ -56,6 +74,7 @@ impl Default for Options {
         Self {
             paths: Vec::new(),
             servers: Vec::new(),
+            clouds: Vec::new(),
             allow: Vec::new(),
             server_lines: Some(100_000),
             hide_secrets: true,
@@ -88,7 +107,10 @@ fn wanted(args: impl IntoIterator<Item = String>) -> Result<Wanted, String> {
     if args.next_if(|arg| arg == "login").is_some() {
         return match (args.next(), args.next()) {
             (Some(server), None) if !server.starts_with('-') => Ok(Wanted::Login(server)),
-            _ => Err("Use it as: pulse-mcp login [user@]host[:port]".into()),
+            _ => Err(
+                "Use it as: pulse-mcp login [user@]host[:port], or login \"s3://bucket?key=ID\""
+                    .into(),
+            ),
         };
     }
     let mut options = Options::default();
@@ -115,6 +137,10 @@ fn wanted(args: impl IntoIterator<Item = String>) -> Result<Wanted, String> {
             "--" => only_paths = true,
             "--ssh" => options.servers.push(value()?),
             "--ssh-list" => options.servers.extend(listed(&value()?)),
+            "--cloud" => options
+                .clouds
+                .extend(Some(value()?).filter(|place| !unfilled(place.trim()))),
+            "--cloud-list" => options.clouds.extend(listed(&value()?)),
             "--allow" => options
                 .allow
                 .extend(Some(value()?).filter(|place| !unfilled(place.trim()))),
@@ -156,13 +182,19 @@ fn local_offset_minutes() -> i64 {
 
 fn serve(options: Options) -> Result<(), String> {
     let client = Arc::new(SshClient::new());
-    let access = Access::new(&options.paths, &options.servers, &options.allow, &client)?;
+    let access = Access::new(
+        &options.paths,
+        &options.servers,
+        &options.clouds,
+        &options.allow,
+        &client,
+    )?;
     for note in &access.left_out {
         eprintln!("pulse-mcp: {note}");
     }
     if access.is_empty() && access.allowed.is_empty() {
         eprintln!(
-            "pulse-mcp: nothing to read yet. Add log files, folders or --ssh servers to its arguments."
+            "pulse-mcp: nothing to read yet. Add log files, folders, cloud addresses or --ssh servers to its arguments."
         );
     }
     let zone = Clock::minutes(local_offset_minutes());
@@ -171,7 +203,15 @@ fn serve(options: Options) -> Result<(), String> {
         .iter()
         .map(|held| held.server.clone())
         .collect();
-    let hub = Arc::new(Hub::start(zone, servers, options.server_lines));
+    let allowed = access.allowed.iter().filter_map(|rule| match rule {
+        Allowed::In(held) => Some(held),
+        _ => None,
+    });
+    let buckets = allowed
+        .chain(&access.cloud)
+        .map(|held| held.bucket.clone())
+        .collect();
+    let hub = Arc::new(Hub::start(zone, servers, buckets, options.server_lines));
     let logs = Logs::new(
         hub.clone(),
         access,
@@ -291,6 +331,24 @@ mod tests {
                 ..Options::default()
             }))
         );
+        assert_eq!(
+            read(&[
+                "s3://logs/api",
+                "--cloud=gs://logs?public",
+                "--cloud-list=az://acct/logs, s3://more,",
+                "--cloud-list=${user_config.buckets}",
+                "--cloud=${user_config.buckets}",
+            ]),
+            Ok(Wanted::Serve(Options {
+                paths: vec!["s3://logs/api".into()],
+                clouds: vec![
+                    "gs://logs?public".into(),
+                    "az://acct/logs".into(),
+                    "s3://more".into()
+                ],
+                ..Options::default()
+            }))
+        );
         assert_eq!(read(&["--help"]), Ok(Wanted::Help));
         for wrong in [
             &["--ssh"][..],
@@ -298,6 +356,7 @@ mod tests {
             &["--delete"],
             &["login"],
             &["login", "a", "b"],
+            &["--cloud"],
         ] {
             assert!(read(wrong).is_err(), "{wrong:?}");
         }

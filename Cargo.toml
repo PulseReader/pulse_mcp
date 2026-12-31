@@ -1,6 +1,6 @@
 [package]
 name = "pulse_mcp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "An MCP server that lets an AI read and search logs through the PulseReader engine"
 publish = false
@@ -10,6 +10,7 @@ name = "pulse-mcp"
 path = "src/main.rs"
 
 [dependencies]
+pulse_cloud = { git = "ssh://git@github.com/PulseReader/pulse_cloud.git", branch = "main" }
 pulse_core = { git = "ssh://git@github.com/PulseReader/pulse_core.git", branch = "main" }
 pulse_engine = { git = "ssh://git@github.com/PulseReader/pulse_engine.git", branch = "main" }
 pulse_parsers = { git = "ssh://git@github.com/PulseReader/pulse_parser.git", branch = "main" }
